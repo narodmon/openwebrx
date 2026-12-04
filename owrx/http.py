@@ -27,24 +27,35 @@ from owrx.controllers.profile import ProfileController
 from owrx.controllers.imageupload import ImageUploadController
 from owrx.controllers.robots import RobotsController
 from owrx.storage import Storage
+from owrx.config import Config
 
 from http.server import BaseHTTPRequestHandler
 from urllib.parse import urlparse, parse_qs
 from abc import ABC, abstractmethod
 from http.cookies import SimpleCookie
 from datetime import datetime
+from typing import Union
 
 import ipaddress
 import posixpath
 import re
 import logging
+import threading
 
 logger = logging.getLogger(__name__)
 logger.setLevel(logging.INFO)
 
 
+# strip IPv6 header and parse remaining IPv4 address
+def parseIp(ip):
+    try:
+        return ipaddress.ip_address(re.sub("^::ffff:", "", ip))
+    except ValueError:
+        return None
+
+
 class Request(object):
-    def __init__(self, url, method, headers, local):
+    def __init__(self, url, method, headers, ip):
         parsed_url = urlparse(url)
         self.path = parsed_url.path
         self.query = parse_qs(parsed_url.query)
@@ -52,9 +63,12 @@ class Request(object):
         self.method = method
         self.headers = headers
         self.cookies = SimpleCookie()
-        self.local = local;
+        self.ip = ip;
         if "Cookie" in headers:
             self.cookies.load(headers["Cookie"])
+
+    def isLocal(self):
+        return self.ip and self.ip.is_private
 
     def setMatches(self, matches):
         self.matches = matches
@@ -93,16 +107,33 @@ class RegexRoute(Route):
 
 
 class Router(object):
+    sharedInstance = None
+    creationLock = threading.Lock()
+
+    # get shared instance of Router class
+    @staticmethod
+    def getSharedInstance():
+        with Router.creationLock:
+            if Router.sharedInstance is None:
+                Router.sharedInstance = Router()
+        return Router.sharedInstance
+
     def __init__(self):
+        self.bannedAgents = None
+        self.bannedNets = None
+        pm = Config().get()
+        pm.wireProperty("banned_agents", self._setBannedAgents)
+        pm.wireProperty("banned_nets", self._setBannedNets)
+
         self.routes = [
             StaticRoute("/", IndexController),
-            StaticRoute("/robots.txt", RobotsController),
             StaticRoute("/status.json", StatusController),
             RegexRoute("^/static/(.+)$", OwrxAssetsController),
             RegexRoute("^/compiled/(.+)$", CompiledAssetsController),
             RegexRoute("^/aprs-symbols/(.+)$", AprsSymbolsController),
             StaticRoute("/ws/", WebSocketController),
-            RegexRoute("^(/favicon.ico)$", OwrxAssetsController),
+            RegexRoute("^/(robots.txt)$", OwrxAssetsController),
+            RegexRoute("^/(favicon.ico)$", OwrxAssetsController),
             StaticRoute("/map", MapController),
             StaticRoute("/features", FeatureController),
             StaticRoute("/api/features", ApiController),
@@ -207,34 +238,91 @@ class Router(object):
         if request.path.endswith("/") and not path.endswith("/"):
             path += "/"
         request.path = path
-        # get route for this URL
-        route = self.find_route(request)
+        # check for bans
+        if self._agentBanned(request):
+            # this user agent has been banned
+            route = None
+        elif self._networkBanned(request):
+            # this network has been banned
+            route = None
+        else:
+            # get route for this URL
+            route = self.find_route(request)
+        # follow the route
         if route is not None:
             controller = route.controller
             controller(handler, request, route.controllerOptions).handle_request()
         else:
             handler.send_error(404, "Not Found", "The page you requested could not be found.")
 
+    def _agentBanned(self, request):
+        if not self.bannedAgents or "User-Agent" not in request.headers:
+            return False
+        else:
+            return self.bannedAgents.search(request.headers["User-Agent"])
+
+    def _networkBanned(self, request):
+        if not self.bannedNets:
+            return False
+        else:
+            # check origin of forwarded request
+            if "x-forwarded-for" in request.headers:
+                ip = parseIp(request.headers['x-forwarded-for'].split(',')[0])
+                if ip and not ip.is_private and any(ip in net for net in self.bannedNets):
+                    return True
+            # check actual request IP, always allow local IPs
+            ip = request.ip
+            return ip and not ip.is_private and any(ip in net for net in self.bannedNets)
+
+    def _setBannedAgents(self, banned: Union[str, None]):
+        # clean comma-separated list of banned agent strings
+        # and convert it to a regular expression
+        if not banned:
+            self.bannedAgents = None
+        else:
+            self.bannedAgents = re.compile("|".join(
+                re.sub(r"[^a-zA-Z0-9@_\-]", "", x).strip()
+                for x in banned.split(",")
+            ))
+
+    def _setBannedNets(self, banned: Union[str, None]):
+        # clean comma-separated list of banned IP patterns
+        # and convert it to a list of networks
+        if not banned:
+            self.bannedNets = None
+        else:
+            nets = []
+            for pattern in banned.split(","):
+                parts = pattern.strip().split(".")
+                wilds = 0
+                for part in reversed(parts):
+                    if part == "*":
+                        wilds += 1
+                    else:
+                        break
+                addr = ".".join("0" if x == "*" else x for x in parts)
+                prefix = 32 - wilds * 8
+                try:
+                    nets.append(ipaddress.ip_network(f"{addr}/{prefix}"))
+                except ValueError:
+                    logger.error(f"Bad banned network '{addr}/{prefix}'")
+            self.bannedNets = nets
+
 
 class RequestHandler(BaseHTTPRequestHandler):
     timeout = 30
-    router = Router()
 
     def log_message(self, format, *args):
         logger.debug("%s - - [%s] %s", self.address_string(), self.log_date_time_string(), format % args)
 
     def do_GET(self):
-        self.router.route(self, self._build_request("GET"))
+        Router.getSharedInstance().route(self, self._build_request("GET"))
 
     def do_POST(self):
-        self.router.route(self, self._build_request("POST"))
+        Router.getSharedInstance().route(self, self._build_request("POST"))
 
     def do_DELETE(self):
-        self.router.route(self, self._build_request("DELETE"))
+        Router.getSharedInstance().route(self, self._build_request("DELETE"))
 
     def _build_request(self, method):
-        try:
-            local = ipaddress.ip_address(self.address_string()).is_private
-        except Exception:
-            local = False
-        return Request(self.path, method, self.headers, local)
+        return Request(self.path, method, self.headers, parseIp(self.address_string()))

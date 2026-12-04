@@ -1,3 +1,22 @@
+**1.2.133**
+- Added sample rates supported by new AirspyHF+ firmware.
+- Added configurable list of banned user agents.
+- Added configurable list of banned networks.
+- Added user-configurable robots.txt.
+- Opted default OWRX+ install out of all bot scans.
+- Fixed deadlock in connection.py [Luca Marchesano].
+- Fixed deadlock in SdrSource / ConnectorSource.
+- Fixed exception when client audio chain is empty.
+- Now requiring Dablin 1.16 that uses CS16 audio.
+
+**1.2.132**
+- Now requiring Dablin 1.15, since we need S16 output.
+- Now treating "h00" APRS value as 100% humidity.
+- Now stopping TcpSource when Direwolf stops.
+- Fixed minor JavaScript WakeLock issue.
+- Fixed Dream DRM stereo sound.
+- Fixed Dablin DAB stereo sound.
+
 **1.2.131**
 - Switched DRM and DAB decoders to stereo.
 - Greatly improved SSTV synchronization.

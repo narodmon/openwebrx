@@ -11,6 +11,9 @@ Disallow: /logout
 Disallow: /pwchange
 Disallow: /settings
 Disallow: /imageupload
+Disallow: /ban
+Disallow: /unban
+Disallow: /broadcast
 """,
             content_type="text/plain",
         )
